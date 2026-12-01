@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # ---------- Campos que el chat puede anotar ----------
 
-Tipo = Literal["pesos", "entero", "digitos", "booleano", "item"]
+Tipo = Literal["pesos", "entero", "digitos", "booleano", "item", "fecha"]
 
 # clave → (campo en Respuestas, tipo, etiqueta, mínimo, máximo)
 CAMPOS: dict[str, tuple[str, Tipo, str, float, float]] = {
@@ -97,6 +97,7 @@ CAMPOS: dict[str, tuple[str, Tipo, str, float, float]] = {
     "ultimos_dos_digitos_cedula": ("ultimos_dos_digitos_nit", "digitos", "Dos últimos dígitos de tu cédula", 0, 99),
     "responsable_iva": ("responsable_iva", "booleano", "Responsable de IVA", 0, 1),
     "restar_componente_inflacionario": ("restar_componente_inflacionario", "booleano", "Restar el componente inflacionario de tus rendimientos", 0, 1),
+    "fecha_presentacion": ("fecha_presentacion", "fecha", "Fecha en que presentas (o presentaste) la declaración (AAAA-MM-DD)", 0, 0),
     "sancionado_ultimos_2_anios": ("sin_sanciones_ultimos_2_anios", "booleano", "Sancionado por declarar tarde en los últimos 2 años", 0, 1),
     "bien": ("bienes_adicionales", "item", "Bien", 1, 5e10),
     "deuda": ("deudas_adicionales", "item", "Deuda", 1, 5e10),
@@ -358,6 +359,18 @@ def aplicar(
             b = v if isinstance(v, bool) else str(v).strip().lower() in ("true", "si", "sí", "1")
             _poner(r, ruta, (not b) if clave == "sancionado_ultimos_2_anios" else b)
             hechas.append(Anotacion(clave=clave, etiqueta=etiqueta, valor="Sí" if b else "No"))
+        elif tipo == "fecha":
+            f = _leer_fecha(item.get("valor"))
+            if f is None:
+                continue
+            if not (2021 <= f.year <= date.today().year + 2):
+                continue
+            # La fecha tiene que salir de lo que escribió: el día en números o «hoy»
+            if verificar_cifras and str(f.day) not in re.findall(r"\d+", texto_usuario) and not re.search(r"\bhoy\b", norm(texto_usuario)):
+                rechazadas.append(etiqueta)
+                continue
+            _poner(r, ruta, f)
+            hechas.append(Anotacion(clave=clave, etiqueta=etiqueta, valor=f.strftime("%d/%m/%Y")))
         elif tipo == "item":
             concepto = str(item.get("concepto") or "").strip()[:80]
             if clave == "bien" and concepto:
@@ -406,7 +419,7 @@ def quitar(respuestas: Respuestas, items: list[dict[str, Any]]) -> tuple[Respues
         elif tipo == "entero" and _leer(r, ruta):
             _poner(r, ruta, None if clave == "declaraciones_previas" else 0)
             quitadas.append(etiqueta)
-        elif tipo == "digitos" and _leer(r, ruta):
+        elif tipo in ("digitos", "fecha") and _leer(r, ruta):
             _poner(r, ruta, None)
             quitadas.append(etiqueta)
     return r, quitadas
@@ -709,9 +722,12 @@ def _concepto_de(clausula: str) -> dict[str, Any] | None:
             return {"campo": "deuda", "concepto": "Crédito con el banco"}
         return {"campo": "deuda", "concepto": "Deuda"}
     campo = next((cp for patron, cp in _CONCEPTOS if re.search(patron, clausula)), None)
+    m = _RE_BIEN.search(clausula)
+    # «Un carro que me costó 84 millones» es un bien, no costos de trabajo independiente (el verbo «costó» queda como «costo»)
+    if campo == "costos_independiente" and m and not re.search(r"\bcostos\b|gastos? (del|de mi)", clausula):
+        campo = None
     if campo:
         return {"campo": campo}
-    m = _RE_BIEN.search(clausula)
     if m:
         concepto = _BIENES[m.group(1)]
         if concepto != "Criptomonedas" and _RE_EXTERIOR.search(clausula):
@@ -789,6 +805,50 @@ def correccion(mensaje: str, historial: list[MensajeHistorial]) -> list[dict[str
     return []
 
 
+_NOMBRES_MES = {m: i for i, m in enumerate(
+    ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"], start=1)}
+_NOMBRES_MES["setiembre"] = 9
+
+
+def _leer_fecha(valor: Any) -> date | None:
+    """Una fecha como la escriba el modelo o el código: 2026-08-27, 27/08/2026, «27 de agosto de 2026»."""
+    if isinstance(valor, date):
+        return valor
+    texto = norm(str(valor or ""))
+    try:
+        if m := re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})", texto):
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if m := re.match(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", texto):
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        return None
+    return _fecha_presentacion("presente el " + texto) if texto else None
+
+
+def _fecha_presentacion(msg: str) -> date | None:
+    """«La presenté el 27 de agosto», «la voy a presentar el 15/12/2026», «fecha de presentación: 2026-08-27», «la presento hoy».
+
+    Sin esa fecha se calcula como si se presentara hoy (y una declaración ya presentada a tiempo saldría con sanción)."""
+    if not re.search(r"\bpresent\w*|\bradic\w*|fecha de presentacion|\b(la )?(declare|subi|firme)\b", msg):
+        return None
+    hoy = date.today()
+    try:
+        m = re.search(r"\b(\d{1,2}) de (" + "|".join(_NOMBRES_MES) + r")(?: (?:de|del) (\d{4}))?\b", msg)
+        if m:
+            return date(int(m.group(3) or hoy.year), _NOMBRES_MES[m.group(2)], int(m.group(1)))
+        m = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", msg)
+        if m:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        m = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b", msg)
+        if m:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:  # 31 de febrero y similares
+        return None
+    if re.search(r"\bhoy\b", msg):
+        return hoy
+    return None
+
+
 def _extraer_datos(mensaje: str) -> list[dict[str, Any]]:
     """Datos de la declaración que el usuario escribió, con reglas. El periodo queda vacío si no lo dijo."""
     msg = norm(mensaje)
@@ -845,6 +905,9 @@ def _extraer_datos(mensaje: str) -> list[dict[str, Any]]:
         anotar.append({"campo": "responsable_iva", "valor": False})
     elif re.search(r"soy responsable de iva", msg):
         anotar.append({"campo": "responsable_iva", "valor": True})
+    f = _fecha_presentacion(msg)
+    if f:
+        anotar.append({"campo": "fecha_presentacion", "valor": f.isoformat()})
     # «No restes el componente inflacionario» / «déjalo como la sugerida» (casilla 59 en cero) o lo contrario
     if re.search(r"componente inflacionario", msg):
         if re.search(r"\bno\b(?! se\b)(?:\s+\w+){0,2}?\s+(rest|quit|descuent|apliq|tom|us)\w*|sin (restar|aplicar|el componente)|como (la|en la) (declaracion )?sugerida|dej\w*\b.{0,40}\ben (cero|0)\b", msg):
@@ -852,6 +915,59 @@ def _extraer_datos(mensaje: str) -> list[dict[str, Any]]:
         elif re.search(r"\b(si|tambien)\b.{0,15}(rest|apliq|descuent)\w*|\b(restalo|aplicalo|restame|restar el componente|resta el componente)\b", msg):
             anotar.append({"campo": "restar_componente_inflacionario", "valor": True})
     return anotar
+
+
+_RE_HEREDO = re.compile(r"herencia|herede|heredamos|heredo|heredad\w*|legado|sucesion")
+_CAMPOS_HERENCIA = ("herencia", "herencia_vivienda", "herencia_otros_inmuebles")
+
+
+def _cuando_heredo(msg: str, anio: int | None, respuesta_corta: bool = False) -> str | None:
+    """«antes» si el bien heredado ya era suyo antes del año gravable, «este» si lo recibió en el año, None si no lo dijo."""
+    if re.search(r"\bantes\b|hace (\w+ )?(anos|ano|tiempo|rato|meses)|\bya (la|lo|las|los) (tenia|tengo)|de antes|anos atras|"
+                 r"tengo declarad|(la|lo) (declaro|declare|vengo declarando)|el ano pasado|desde hace", msg):
+        return "antes"
+    anios = [int(x) for x in re.findall(r"\b(19\d\d|20\d\d)\b", msg)]
+    if anio and anios:
+        if anio in anios:
+            return "este"
+        if all(a < anio for a in anios):
+            return "antes"
+    if re.search(r"este ano|recien|acabo de" + (r"|\bsi\b|en el ano" if respuesta_corta else ""), msg):
+        return "este"
+    return None
+
+
+def _herencia_de_bien(mensaje: str, anotar: list[dict[str, Any]], anio: int, p: PreguntaPendiente | None
+                      ) -> tuple[list[dict[str, Any]], PreguntaPendiente | None]:
+    """«Tengo otra casa que heredé, vale 84 millones»: si la heredó antes del año gravable es solo patrimonio;
+    si la recibió en el año también es ganancia ocasional. Si no dijo cuándo, se pregunta (antes se tomaba
+    siempre como herencia del año: ganancia ocasional y sin sumarla al patrimonio)."""
+    msg = norm(mensaje)
+    m = _RE_BIEN.search(msg)
+    if not _RE_HEREDO.search(msg) or not m:
+        return anotar, None
+    concepto = _BIENES[m.group(1)]
+    if concepto != "Criptomonedas" and _RE_EXTERIOR.search(msg):
+        concepto += " en el exterior"
+    suyos = [a for a in anotar if a.get("campo") in _CAMPOS_HERENCIA or a.get("campo") == "bien"]
+    valores = [v for v in (_a_float(a.get("valor")) for a in suyos) if v] or [x for x in numeros.cantidades(msg) if x >= 1000]
+    if not valores:
+        return anotar, None
+    valor = valores[0]
+    campo_go = next((a["campo"] for a in suyos if a.get("campo") in _CAMPOS_HERENCIA), "herencia")
+    resto = [a for a in anotar if a not in suyos]
+    cuando = _cuando_heredo(msg, anio)
+    if cuando == "antes":
+        return resto + [{"campo": "bien", "concepto": concepto, "valor": valor}], None
+    if cuando == "este":
+        return resto + [{"campo": campo_go, "valor": valor}, {"campo": "bien", "concepto": concepto, "valor": valor}], None
+    texto = (f"¿Esa {concepto.lower()} la recibiste por herencia en {anio} o ya la tenías de antes? "
+             f"Si fue en {anio} es ganancia ocasional; si es de antes, solo va en tu patrimonio.")
+    return resto, PreguntaPendiente(
+        texto=texto, temas=["herencia_cuando"], campo=campo_go, valor=valor, concepto=concepto,
+        intencion=p.intencion if p else None, rondas=p.rondas if p else 0,
+        partes=[ParteDePregunta(tema="herencia_cuando", texto=texto, opciones=[f"En {anio}", f"Antes de {anio}"])],
+    )
 
 
 def _respuesta_a_pendiente(mensaje: str, p: PreguntaPendiente, ya: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -871,6 +987,13 @@ def _respuesta_a_pendiente(mensaje: str, p: PreguntaPendiente, ya: list[dict[str
             if concepto["campo"] in CAMPOS and CAMPOS[concepto["campo"]][1] == "pesos":
                 item["periodo"] = periodo_de(msg)
             salida.append(item)
+    if "herencia_cuando" in p.temas and p.valor and p.concepto and not campos_ya & {"bien", *_CAMPOS_HERENCIA}:
+        m_anio = re.search(r"\ben (20\d\d)\b", p.texto)
+        cuando = _cuando_heredo(msg, int(m_anio.group(1)) if m_anio else None, respuesta_corta=True)
+        if cuando == "este":
+            salida.append({"campo": p.campo or "herencia", "valor": p.valor})
+        if cuando:
+            salida.append({"campo": "bien", "concepto": p.concepto, "valor": p.valor})
     if _RE_NO_SE.search(msg):
         return salida
     if "valor" in p.temas and p.campo in CAMPOS and montos and not campos_ya:
@@ -1484,6 +1607,10 @@ async def _con_ia(t: TurnoChat, vp: Liquidacion | None, al_texto: AlTexto | None
     tocados = {a.get("campo") for a in plan.anotar + plan.simular + plan.quitar}
     if not plan.simular:
         reglas = _extraer_datos(t.mensaje) or correccion(t.mensaje, t.historial)
+        # La fecha de presentación la leen las reglas con certeza: si la encontraron, vale la de ellas
+        if any(x.get("campo") == "fecha_presentacion" for x in reglas):
+            plan.anotar = [a for a in plan.anotar if a.get("campo") != "fecha_presentacion"]
+            tocados.discard("fecha_presentacion")
         plan.anotar += [x for x in reglas if x.get("campo") not in tocados]
     # Respuestas cortas a la pregunta pendiente que el modelo no anotó
     if e.pregunta_pendiente:
@@ -1724,6 +1851,9 @@ async def responder(t: TurnoChat, al_texto: AlTexto | None = None) -> RespuestaC
         else:
             notas_venta.append(f"Vendiste {_con_articulo(concepto)} por menos de lo que te costó, así que no hay ganancia que declarar. Si ya no lo tenías al 31 de diciembre, no va en tu patrimonio.")
 
+    # 2b. Bienes heredados: ¿del año (ganancia ocasional + patrimonio) o de antes (solo patrimonio)?
+    plan.anotar, pregunta_herencia = _herencia_de_bien(t.mensaje, plan.anotar, plan.cambiar_anio or e.anio_gravable, p)
+
     # 3. Quitar y anotar
     r = e.respuestas
     r, quitadas = quitar(r, plan.quitar)
@@ -1746,7 +1876,7 @@ async def responder(t: TurnoChat, al_texto: AlTexto | None = None) -> RespuestaC
         if not uvt or bienes_exterior(r) <= 2000 * uvt:
             frases = [f for f in re.split(r"(?<=[.!?])\s+", respuesta) if "160" not in f]
             respuesta = " ".join(frases) or ("Listo, lo anoté en tu patrimonio." if hechas else "")
-    if pregunta_codigo and con_ia:
+    if (pregunta_codigo or pregunta_herencia) and con_ia:
         respuesta = ("Anoté lo demás." if hechas else "")  # la pregunta del código reemplaza lo que dijo el modelo
     partes.append(respuesta)
     partes.extend(notas_venta)
@@ -1776,7 +1906,7 @@ async def responder(t: TurnoChat, al_texto: AlTexto | None = None) -> RespuestaC
     descartados = descartes(t.mensaje, pendientes)
     todos_descartados = list(dict.fromkeys([*e.descartados, *descartados]))
     ya = list(dict.fromkeys([*e.ya_preguntado, *descartados]))
-    pregunta: PreguntaPendiente | None = pregunta_codigo or pregunta_venta or plan.pregunta
+    pregunta: PreguntaPendiente | None = pregunta_codigo or pregunta_venta or pregunta_herencia or plan.pregunta
     calcular = plan.calcular and not pregunta
     insiste = plan.insiste
     simulacion: Simulacion | None = None
